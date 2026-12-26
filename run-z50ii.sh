@@ -4,6 +4,7 @@
 # Usage:
 #   ./run-z50ii.sh                              # Boot stock Z50II C1.03 in interactive macOS window
 #   ./run-z50ii.sh --zplugin /path/to/foo.zplugin  # Replay .zplugin onto stock EG and boot patched firmware
+#   ./run-z50ii.sh --sd /path/to/card.raw       # Attach a raw FAT32 virtual SD card image (slot A:)
 #   ./run-z50ii.sh --headless                   # Headless mode (writes runs/live_frame.ppm + QMP socket)
 #
 # Interactive window keyboard controls (when running with -display cocoa):
@@ -34,6 +35,7 @@ EG_BIN="$FW/eg2295_0103d0.bi"
 DISPLAY_ARGS=(-display cocoa)
 EXTRA_MACHINE=""
 QMP_ARGS=()
+SD_ARGS=()
 ZPLUGIN=""
 TAG="interactive"
 
@@ -45,6 +47,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --eg)
             EG_BIN="$2"
+            shift 2
+            ;;
+        --sd)
+            SD_ARGS=(-drive "if=sd,file=$2,format=raw")
             shift 2
             ;;
         --headless)
@@ -99,4 +105,5 @@ exec "$QEMU" \
     -bios "$EG_BIN" \
     "${DISPLAY_ARGS[@]}" \
     -serial "file:$RUNS/serial_${TAG}.log" \
+    "${SD_ARGS[@]}" \
     "${QMP_ARGS[@]}"

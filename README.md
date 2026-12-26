@@ -9,11 +9,12 @@ Patches for **QEMU v10.2.4** and companion host tools that bring up the **Nikon 
 
 ## 简介（中文概览）
 
-本仓库提供基于 **QEMU v10.2.4** 的 79 个补丁（`git am` 序列）以及配套 Python 工具与启动脚本，用于在电脑上离线仿真运行 **尼康 Z50II（C1.03）** 固件：
+本仓库提供基于 **QEMU v10.2.4** 的 80 个补丁（`git am` 序列）以及配套 Python 工具与启动脚本，用于在电脑上离线仿真运行 **尼康 Z50II（C1.03）** 固件：
 
 - `patches/0001–0061`：上游 Z 6III / EXPEED 7 `nikon-z63` 共享机器与外设模型（来自 `emf37/z5ii-qemu`）。
 - `patches/0062–0078`：上游 `emf37/z5ii-qemu` Z5II 启动、显示、MCU 按键与 Linux 交接补丁。
 - `patches/0079`：**Nikon Z50II (C1.03)** 适配补丁（`ex2295` 副控 MCU 4×5 按键矩阵与 11 位快门凸轮、延迟唤醒 MCU、菜单全局透明度、`Z50II_LI_STATE_BASE = 0x0A02F9D000` Linux 交接、Live View 边界模型、`Z63_KEY_REPORT` 按键日志与可选 JPEG dump）。
+- `patches/0080`：**虚拟 SD 卡块设备后端**（在主 SDIO `0x17820000` + GIC SPI 100 上挂载标准 `sysbus-sdhci` + `sd-card`，支持 ADMA2 与 EXPEED 7 NoC group 12 DMA 映射、EXS `0x17a0000c` 卡检测及 `qom-set /machine sd-card`，并修复上游 `hw/sd/sd.c` 中 `ACMD22` 大端序 Bug），可通过 `-drive if=sd,<card.raw>,format=raw` 或 `./run-z50ii.sh --sd <card.raw>` 挂载虚拟 FAT32 SD 卡。
 - `z50ii-tools/`：Z50II 专用的合成 SNOR/NAND 置备、`.zplugin` 回放、无头 QMP 按键驱动截图与 Live View 验证脚本。
 - `run-z50ii.sh`：一键启动交互式窗口（macOS Cocoa）、无头模式或回放 `.zplugin` 补丁固件。
 
@@ -30,7 +31,8 @@ z50ii-qemu/
 ├── patches/
 │   ├── 0001..0061-*.patch     Shared nikon-z63 EXPEED 7 machine (upstream)
 │   ├── 0062..0078-*.patch     Z5II bring-up (emf37/z5ii-qemu upstream)
-│   └── 0079-Z50II-*.patch     Nikon Z50II (C1.03) bring-up patch
+│   ├── 0079-Z50II-*.patch     Nikon Z50II (C1.03) bring-up patch
+│   └── 0080-Z50II-*.patch     Virtual SD card backend (SDIO 0x17820000 + ACMD22 fix)
 ├── z50ii-tools/
 │   ├── apply_zplugin.py       Replay SAPLUGIN v6 (.zplugin) onto stock EG
 │   ├── snor_user_build_z50ii.py   Build synthetic Z50II SNOR_USER image
@@ -49,7 +51,8 @@ z50ii-qemu/
 - **Linux Hand-off**: Probes `Z50II_LI_STATE_BASE` (`0x0A02F9D000`) in addition to the Z5II base when patching the RTOS-loaded DTB for `initramfs` and UART console routing.
 - **1280×960 GUI / Menus**: Supports Z50II menu draws with non-255 global opacity (`c47[0xc1]`) and composes native menus via `scanout-dump=`.
 - **Real `ex2295` MCU Keys**: Models the 4×5 GPIO key matrix (`PF1..PF4 × PF7..PF11`), direct active-low buttons (`half`, `full`, `af-on`), and the 11-position Z50II shutter cam cycle.
-- **SAPLUGIN v6 Testing**: `run-z50ii.sh --zplugin` and `z50ii_qemu_ui.py --zplugin` replay `.zplugin` packages (such as [`BCLWC/Z502-Patch`](https://github.com/BCLWC/Z502-Patch)) onto stock `eg2295_0103d0.bi` with full CRC-32 / SHA-256 verification before booting.
+- **SAPLUGIN v6 Testing**: `run-z50ii.sh --zplugin` and `z50ii_qemu_ui.py --zplugin` replay `.zplugin` packages (such as [`BCLWC/Z502-Patch`](https://github.com/BCLWC/Z502-Patch) and [`BCLWC/z502-loader`](https://github.com/BCLWC/z502-loader)) onto stock `eg2295_0103d0.bi` with full CRC-32 / SHA-256 verification before booting.
+- **Virtual FAT32 SD Card (`slot A:`)**: Pass `-drive if=sd,<card.raw>,format=raw` (or `./run-z50ii.sh --sd <card.raw>`) to mount a power-of-2 raw FAT32 SD image through SDIO `0x17820000` (ADMA2 + GIC SPI 100 + NoC group 12 DMA window). Verified end-to-end with [`BCLWC/z502-loader`](https://github.com/BCLWC/z502-loader) loading and executing an AArch64 `FNB3` `A:\FENESTRA\BOOT.BIN` payload.
 - **Live View Pipeline**: Enables the `event1508` front/output0 boundary models for live-view frame testing (`z50ii_liveview.py`).
 
 ### Current Limitations
@@ -62,7 +65,7 @@ z50ii-qemu/
 
 ## Build Instructions
 
-### 1. Clone QEMU v10.2.4 and Apply All 79 Patches
+### 1. Clone QEMU v10.2.4 and Apply All 80 Patches
 
 ```bash
 git clone --depth 1 --branch v10.2.4 https://gitlab.com/qemu-project/qemu.git qemu-src
@@ -126,8 +129,11 @@ python3 z50ii-tools/nand_provision_z50ii.py \
 # Stock Z50II C1.03
 ./run-z50ii.sh
 
-# Patched Z50II C1.03 (.zplugin from BCLWC/Z502-Patch)
+# Patched Z50II C1.03 (.zplugin from BCLWC/Z502-Patch or BCLWC/z502-loader)
 ./run-z50ii.sh --zplugin /path/to/Z50II-C103-combo.zplugin
+
+# With a raw FAT32 virtual SD card image (e.g. 64 MiB power-of-2 image)
+./run-z50ii.sh --zplugin /path/to/z502-c103-loader.zplugin --sd /path/to/card.raw
 ```
 
 ### Headless Mode & Automated UI Screenshots

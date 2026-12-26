@@ -1,0 +1,336 @@
+From e945407cd8bfc92b81c0cb01a791ccaf5c997bcf Mon Sep 17 00:00:00 2001
+From: BCLWC <327789437+BCLWC@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:48:53 +0800
+Subject: [PATCH] Z50II: virtual SD card backend on SDIO 0x17820000 and ACMD22
+ endian fix
+
+Attach QEMU's TYPE_SYSBUS_SDHCI + TYPE_SD_CARD to the primary SDIO slot
+(0x17820000..0x178200ff, GIC SPI 100) whenever -drive if=sd,... is passed:
+
+- nikon-z63-storage.h: map sysbus-sdhci at 0x17820000..0x178200ff with
+  ADMA2+SDMA capareg (0x016832b2), vendor version 0x0102 (required by
+  Nikon's dma_sel(3) check on +0xFC), and an EXPEED 7 bus-address DMA
+  alias (0x40000000 -> DRAM 0xA00000000). Shift the vendor register file
+  for slot 0 to +0x100..+0xfff. Leave UHS2L/SDH40 untouched so UHS-II
+  falls back cleanly to SDIO.
+- nikon-z63-noc.h: tile SDIO group 12 (0x1409c040) across the 1 GiB DRAM
+  window (0x40000000..0x7fffffff -> 0xA00000000..0xA3fffffff) so the RTOS
+  VA-to-bus translator resolves ADMA2 descriptor and data buffers.
+- nikon-z63-usb.h & nikon-z63.c: drive EXS active-low card detect
+  (0x17a0000c bit 0) from -drive if=sd,... and expose QOM property
+  /machine sd-card for runtime card removal/insertion.
+- hw/sd/sd.c: send ACMD22 (SEND_NUM_WR_BLOCKS) in big-endian byte order
+  per the SD Physical Layer Specification (Table 4-32), fixing FAT32
+  mount write-verification failures on little-endian hosts.
+---
+ hw/arm/nikon-z63-noc.h     | 10 +++++
+ hw/arm/nikon-z63-storage.h | 78 +++++++++++++++++++++++++++++++++++---
+ hw/arm/nikon-z63-usb.h     | 29 ++++++--------
+ hw/arm/nikon-z63.c         | 33 ++++++++++++++--
+ hw/sd/sd.c                 |  4 +-
+ 5 files changed, 126 insertions(+), 28 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-noc.h b/hw/arm/nikon-z63-noc.h
+index 181ea68..1b60f38 100644
+--- a/hw/arm/nikon-z63-noc.h
++++ b/hw/arm/nikon-z63-noc.h
+@@ -128,6 +128,13 @@ static void z63_noc_provision(Z63Noc *n)
+                     start = 0x40000000 + (e / 2) * 0x20000000ULL;
+                     size = 0x20000000;
+                 }
++                if (g == 12) {
++                    /* SDIO (group 12, 8 read + 8 write 128 MiB slots): tile the
++                     * 1 GiB DRAM linearly onto local bus 0x40000000..0x7FFFFFFF
++                     * (RTOS startup adds 0x200000000 -> 0xA00000000..0xA3FFFFFFF). */
++                    start = 0x40000000 + (e / 2) * 0x08000000ULL;
++                    size = 0x08000000;
++                }
+                 if (g == 16) {
+                     start = 0x80000000;
+                     size = 0x40000000;
+@@ -142,6 +149,9 @@ static void z63_noc_provision(Z63Noc *n)
+                 if (g == 0 || (g >= 3 && g <= 5)) {     /* see above */
+                     w[4] = (((start & ~0x3fULL) - 0x40000000) >> 28) << 27;
+                     w[5] = 0;
++                } else if (g == 12) {
++                    w[4] = (e / 2) * 0x08000000U;
++                    w[5] = 0;
+                 }
+             }
+         }
+diff --git a/hw/arm/nikon-z63-storage.h b/hw/arm/nikon-z63-storage.h
+index 0025804..e7e5fc7 100644
+--- a/hw/arm/nikon-z63-storage.h
++++ b/hw/arm/nikon-z63-storage.h
+@@ -145,6 +145,21 @@
+ #ifndef HW_ARM_NIKON_Z63_STORAGE_H
+ #define HW_ARM_NIKON_Z63_STORAGE_H
+ 
++#include "hw/sd/sd.h"
++#include "hw/sd/sdhci.h"
++#include "system/blockdev.h"
++
++/* ADMA2+SDMA SDHCI 3.0 capabilities for the virtual SD card backend:
++ *   TOCLKFREQ=50, TOUNIT=1 (MHz), BASECLKFREQ=50 (MHz), MAXBLOCKLENGTH=0 (512B),
++ *   ADMA2=1 (bit 19), HIGHSPEED=1 (bit 21), SDMA=1 (bit 22), V33=1 (bit 24);
++ *   ADMA1=0, V18=0, BUS64BIT=0.
++ * Nikon's Z50II block read/write callers invoke dma_sel(3) (ADMA2), which
++ * requires Capabilities bit 19 and Host Controller Version (+0xFC) vendor
++ * byte == 1 (set via SYSBUS_SDHCI(sd)->version = 0x0102 below). With the
++ * EXS 32-bit bus-address DMA alias (0x40000000 -> DRAM 0xA00000000), QEMU's
++ * native SDHCI ADMA2 engine transfers sectors straight to guest DRAM. */
++#define Z63_SD_SDHCI_CAPAREG  0x016832b2ULL
++
+ /* The board's refusal helpers, defined further down the same translation
+  * unit in nikon-z63.c (around lines 791 and 801). They are forward-declared
+  * here so that this file can be included ABOVE `typedef struct
+@@ -361,6 +376,7 @@ typedef struct Z63SdFile {
+     const char *name;
+     hwaddr base;
+     uint32_t size;
++    uint32_t offset_bias;
+     Z63SdFileKind kind;
+     MemoryRegion region;
+     uint32_t words[Z63_SD_MAX_WORDS];
+@@ -369,6 +385,10 @@ typedef struct Z63SdFile {
+ 
+ struct Z63StorageState {
+     Z63SdFile file[Z63_SD_FILES];
++    DeviceState *sdhci;
++    MemoryRegion dma_mr;
++    MemoryRegion dma_dram_bus;
++    MemoryRegion dma_dram_hi;
+     /* Set by -machine storage-caps=stub (see the wiring note at the end).
+      * Off by default so an unmodified run stops at the first Capabilities
+      * read and says so, instead of being handed a declared value it never
+@@ -566,6 +586,7 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
+         z63_stop_read(f->name, f->base + off, size);
+         return 0;
+     }
++    off += f->offset_bias;
+     stored = f->words[off / 4];
+ 
+     /* Z5II storage bring-up: after writing +0x58 = 1 the driver at
+@@ -700,6 +721,7 @@ static void z63_sd_write(void *opaque, hwaddr off, uint64_t value,
+         z63_stop_write(f->name, f->base + off, size, value);
+         return;
+     }
++    off += f->offset_bias;
+     reg = &f->words[off / 4];
+ 
+     switch (z63_sd_class(f, off)) {
+@@ -817,25 +839,70 @@ static void z63_storage_reset(Z63StorageState *s)
+ }
+ 
+ static void z63_create_storage(Z63StorageState *s, Object *owner,
+-                               MemoryRegion *sysmem, hwaddr slot_base)
++                               MemoryRegion *sysmem, hwaddr slot_base,
++                               DeviceState *gic, DriveInfo *sd_dinfo,
++                               MemoryRegion *dram)
+ {
++    bool attach_sd = (slot_base == Z63_SDIO_BASE && gic != NULL && sd_dinfo != NULL);
+     const struct {
+         const char *name;
+         const char *rname;
+         hwaddr base;
+         uint32_t size;
++        uint32_t offset_bias;
+         Z63SdFileKind kind;
+     } files[Z63_SD_FILES] = {
+-        { "SDIO",  "z63-sdio",       slot_base + (Z63_SDIO_BASE  - Z63_SDIO_BASE), Z63_SDIO_SIZE,
++        { "SDIO",  "z63-sdio",
++          attach_sd ? slot_base + 0x100 : slot_base,
++          attach_sd ? Z63_SDIO_SIZE - 0x100 : Z63_SDIO_SIZE,
++          attach_sd ? 0x100 : 0,
+           Z63_SD_FILE_SDIO },
+         { "UHS2L", "z63-uhs2-lower", slot_base + (Z63_UHS2L_BASE - Z63_SDIO_BASE), Z63_UHS2L_SIZE,
+-          Z63_SD_FILE_UHS2L },
++          0, Z63_SD_FILE_UHS2L },
+         { "SDH40", "z63-uhs2-sdh40", slot_base + (Z63_SDH40_BASE - Z63_SDIO_BASE), Z63_SDH40_SIZE,
+-          Z63_SD_FILE_SDH40 },
++          0, Z63_SD_FILE_SDH40 },
+     };
+ 
+     z63_storage_reset(s);
+ 
++    if (attach_sd) {
++        DeviceState *sd = qdev_new(TYPE_SYSBUS_SDHCI);
++        DeviceState *card = qdev_new(TYPE_SD_CARD);
++
++        memory_region_init(&s->dma_mr, owner, "z63-sdhci-dma", UINT64_MAX);
++        if (dram) {
++            uint64_t dram_sz = memory_region_size(dram);
++            memory_region_init_alias(&s->dma_dram_bus, owner,
++                                     "z63-sdhci-dma-bus", dram, 0, dram_sz);
++            memory_region_add_subregion(&s->dma_mr, 0x40000000ULL,
++                                        &s->dma_dram_bus);
++            memory_region_init_alias(&s->dma_dram_hi, owner,
++                                     "z63-sdhci-dma-hi", dram, 0, dram_sz);
++            memory_region_add_subregion(&s->dma_mr, 0xA00000000ULL,
++                                        &s->dma_dram_hi);
++        }
++
++        qdev_prop_set_uint8(sd, "sd-spec-version", 3);
++        qdev_prop_set_uint64(sd, "capareg", Z63_SD_SDHCI_CAPAREG);
++        object_property_set_link(OBJECT(sd), "dma", OBJECT(&s->dma_mr),
++                                 &error_fatal);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(sd), &error_fatal);
++        /* Nikon's dma_sel(3) checks (+0xFC >> 24) == 1 (Vendor Version 1). */
++        SYSBUS_SDHCI(sd)->version = 0x0102;
++        sysbus_mmio_map(SYS_BUS_DEVICE(sd), 0, slot_base);
++        sysbus_connect_irq(SYS_BUS_DEVICE(sd), 0,
++                           qdev_get_gpio_in(gic, Z63_GIC_SPI(Z63_SPI_EXS_UHS2_1_F_SDH30_ALL)));
++        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(sd_dinfo),
++                                &error_fatal);
++        qdev_realize_and_unref(card, qdev_get_child_bus(sd, "sd-bus"),
++                               &error_fatal);
++        s->sdhci = sd;
++        error_report("Z63_SD_CARD: virtual SD card attached on SDHCI 0x%"
++                     HWADDR_PRIx " (SPI %u, ADMA2 capareg=0x%" PRIx64 ")",
++                     slot_base, Z63_SPI_EXS_UHS2_1_F_SDH30_ALL,
++                     (uint64_t)Z63_SD_SDHCI_CAPAREG);
++    }
++
+     for (unsigned i = 0; i < Z63_SD_FILES; i++) {
+         Z63SdFile *f = &s->file[i];
+ 
+@@ -843,8 +910,9 @@ static void z63_create_storage(Z63StorageState *s, Object *owner,
+         f->name = files[i].name;
+         f->base = files[i].base;
+         f->size = files[i].size;
++        f->offset_bias = files[i].offset_bias;
+         f->kind = files[i].kind;
+-        assert(f->size / 4 <= Z63_SD_MAX_WORDS);
++        assert((f->size + f->offset_bias) / 4 <= Z63_SD_MAX_WORDS);
+ 
+         memory_region_init_io(&f->region, owner, &z63_sd_ops, f,
+                               files[i].rname, f->size);
+diff --git a/hw/arm/nikon-z63-usb.h b/hw/arm/nikon-z63-usb.h
+index ceecdf5..c7d1cd7 100644
+--- a/hw/arm/nikon-z63-usb.h
++++ b/hw/arm/nikon-z63-usb.h
+@@ -327,6 +327,11 @@ typedef struct Z63Usb {
+      * on the port -- is left where it is: this is the detect line, which
+      * is what the firmware's card-detect service polls. */
+     bool cfexpress_card_out;
++    /* Virtual SD card attached to the primary SDIO/SDH30 slot (0x17820000).
++     * When sd_card is true and sd_card_out is false, Z63_EXS_SD_DETECT bit 0
++     * reads 0 (active-low card present). */
++    bool sd_card;
++    bool sd_card_out;
+ } Z63Usb;
+ 
+ /* ------------------------------------------------------------------ */
+@@ -494,24 +499,12 @@ static uint64_t z63_exs_read(void *opaque, hwaddr off, unsigned size)
+     }
+ 
+     if (off == Z63_EXS_SD_DETECT) {
+-        /* Bit 0 is the SD slot's card-detect input, active low. The card
+-         * service polls each slot every 50 ms (sub_40327600 ->
+-         * sub_403276E8); the SD slot's sample is sub_4028DB44, which reads
+-         * index 3 of the offset table (this word) and stores ~value & 1
+-         * (MVN / AND #1 at 0x4028db78 / 0x4028db88) as "card present". Its
+-         * only other user is sub_4028D24C's set-up, a read-modify-write
+-         * (& 0xfefcfcff | 0x01010200) that carries bit 0 through. As
+-         * storage the bit read 0 -- a card -- and the camera, finding no
+-         * card behind the host (nikon-z63-storage.h answers an empty
+-         * slot), said "This memory card cannot be accessed": the open
+-         * (sub_402E7878 -> sub_4028DBD0) fails, mount state 2, [Err].
+-         *
+-         * DECLARED CHOICE: the slot is empty, the same configuration
+-         * nikon-z63-storage.h's Present State declares; bit 0 reads 1
+-         * whatever was written. The CFexpress slot needs nothing: its
+-         * detect (sub_4028C1CC, index 2 * port + 13 = +0x044, bit 1,
+-         * active high -- inferred to be detect rather than link because
+-         * sub_4028C6B0 tests it before powering the card) reads 0. */
++        /* Bit 0 is the SD slot's card-detect input, active low.
++         * When a virtual SD card is attached (-drive if=sd,...) and not
++         * ejected via QOM sd-card=false, clear bit 0 (card present). */
++        if (u->sd_card && !u->sd_card_out) {
++            return u->exs_regs[off / 4] & ~1u;
++        }
+         return u->exs_regs[off / 4] | 1;
+     }
+ 
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 16c5b18..9cf7563 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -5211,15 +5211,22 @@ static void z63_init(MachineState *machine)
+         }
+     }
+ 
+-    s->storage.caps_stub = s->storage_caps_stub;
+-    z63_create_storage(&s->storage, OBJECT(machine), sysmem, Z63_SDIO_BASE);
++    {
++        DriveInfo *sd_dinfo = drive_get(IF_SD, 0, 0);
++        s->storage.caps_stub = s->storage_caps_stub;
++        s->usb.sd_card = (sd_dinfo != NULL);
++        z63_create_storage(&s->storage, OBJECT(machine), sysmem, Z63_SDIO_BASE,
++                           s->gic, sd_dinfo, &s->dram);
++    }
+     /* Z5II: the dual-SD board addresses two further host bands the Z 6III
+      * never touches (0x4028ba4c selects 0x17b00000 for channels 0/1/4/5
+      * and 0x17b80000 for the rest). Same model, own state. */
+     s->storage_b.caps_stub = s->storage_caps_stub;
+-    z63_create_storage(&s->storage_b, OBJECT(machine), sysmem, 0x17b00000);
++    z63_create_storage(&s->storage_b, OBJECT(machine), sysmem, 0x17b00000,
++                       NULL, NULL, NULL);
+     s->storage_c.caps_stub = s->storage_caps_stub;
+-    z63_create_storage(&s->storage_c, OBJECT(machine), sysmem, 0x17b80000);
++    z63_create_storage(&s->storage_c, OBJECT(machine), sysmem, 0x17b80000,
++                       NULL, NULL, NULL);
+     z63_wlsd_init(OBJECT(machine), sysmem, s->gic, &s->wlsd_vendor);
+     z63_regwindow_init(OBJECT(machine), sysmem, &s->dev199,
+                        "ISP-APB-DEV-0x199", Z63_DEV199_BASE, Z63_DEV199_SIZE,
+@@ -6050,6 +6057,17 @@ static void z63_prop_set_cfexpress_card(Object *obj, bool value, Error **errp)
+     NIKON_Z63(obj)->usb.cfexpress_card_out = !value;
+ }
+ 
++static bool z63_prop_get_sd_card(Object *obj, Error **errp)
++{
++    Z63Usb *u = &NIKON_Z63(obj)->usb;
++    return u->sd_card && !u->sd_card_out;
++}
++
++static void z63_prop_set_sd_card(Object *obj, bool value, Error **errp)
++{
++    NIKON_Z63(obj)->usb.sd_card_out = !value;
++}
++
+ static bool z63_prop_get_z9_capture(Object *obj, Error **errp)
+ {
+     return NIKON_Z63(obj)->z9_capture;
+@@ -6733,6 +6751,13 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
+         "/machine cfexpress-card false to take the card out and true to put "
+         "it back, which is what the camera's card-detect service polls for. "
+         "The NVMe endpoint itself is left alone.");
++    object_class_property_add_bool(oc, "sd-card",
++                                   z63_prop_get_sd_card,
++                                   z63_prop_set_sd_card);
++    object_class_property_set_description(oc, "sd-card",
++        "Whether the SD slot's EXS card-detect line reports a card present. "
++        "Enabled automatically when -drive if=sd,... is supplied; toggle at "
++        "run time with qom-set /machine sd-card false/true.");
+     object_class_property_add_str(oc, "z9-capture-props",
+                                   z63_prop_get_z9_capture_props,
+                                   z63_prop_set_z9_capture_props);
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 40a75a4..9856ef1 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -2250,8 +2250,10 @@ static sd_rsp_type_t sd_acmd_SD_STATUS(SDState *sd, SDRequest req)
+ /* ACMD22 */
+ static sd_rsp_type_t sd_acmd_SEND_NUM_WR_BLOCKS(SDState *sd, SDRequest req)
+ {
++    uint32_t blk_written_be = cpu_to_be32(sd->blk_written);
++
+     return sd_cmd_to_sendingdata(sd, req, 0,
+-                                 &sd->blk_written, sizeof(sd->blk_written));
++                                 &blk_written_be, sizeof(blk_written_be));
+ }
+ 
+ /* ACMD23 */
+-- 
+2.50.1 (Apple Git-155)
+
