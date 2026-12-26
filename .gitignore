@@ -1,0 +1,21 @@
+# Firmware, dumps, and local runtime state (NEVER commit)
+z50ii-fw/
+runs/
+.deps/
+qemu-src/
+build/
+
+# Binary firmware / card / capture / patch artifacts
+*.bi
+*.bin
+*.img
+*.raw
+*.ppm
+*.zplugin
+*.log
+*.sock
+
+# Python / OS metadata
+__pycache__/
+*.pyc
+.DS_Store

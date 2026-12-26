@@ -1,0 +1,7 @@
+# Nikon Z50II (C1.03) stock firmware identity (bring your own files — NOT distributed here)
+# Required local inputs in z50ii-fw/:
+#   eg2295_0103d0.bi  (Main RTOS / EG application image)
+#   ex2295_010300.bi  (Body STM32 MCU firmware image)
+#   li2295_0103d0.bi  (Linux NISI container: kernel, DTB, initramfs)
+#   LOADER            (Bootloader image)
+824b1cfbaca58e29351bf997eb385bc04eb84da8006074968dff5764dd7ef7a8  eg2295_0103d0.bi
