@@ -158,6 +158,8 @@ python3 z50ii-tools/z50ii_liveview.py --raw /path/to/bars.raw --wait 25
 
 ---
 
-## License
+## Acknowledgments & Disclaimer / 致谢与免责声明
 
-Licensed under **GPL-2.0** ([COPYING](COPYING)). See [NOTICE.md](NOTICE.md) for compliance boundaries and upstream attributions.
+- **Acknowledgments**: Built upon [QEMU Project](https://gitlab.com/qemu-project/qemu) (`v10.2.4`, `GPL-2.0`), [emf37/z5ii-qemu](https://github.com/emf37/z5ii-qemu) (`0001–0078` patch series & `z5ii-tools/`), and the EXPEED 7 / Z 6III QEMU research community.
+- **License**: Licensed under **GPL-2.0** ([COPYING](COPYING)). See [NOTICE.md](NOTICE.md) for strict legal & IP compliance boundaries and full upstream attributions.
+- **Disclaimer**: PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. 本仓库仅供离线固件研究与仿真测试使用，不包含任何尼康原厂固件、密钥或解密工具；与尼康公司（Nikon Corporation）无任何隶属或背书关系。任何仿真结论均不能替代真机测试，使用者自行承担一切风险。
